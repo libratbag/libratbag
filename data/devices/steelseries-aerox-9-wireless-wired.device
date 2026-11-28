@@ -1,0 +1,6 @@
+[Device]
+# Aerox 9 Wireless and Aerox 9 Wireless WOW Edition, USB cable.
+DeviceMatch=usb:1038:185a;usb:1038:1876
+DeviceType=mouse
+Driver=steelseries_aerox
+Name=SteelSeries Aerox 9 Wireless (USB cable)

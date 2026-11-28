@@ -1,0 +1,6 @@
+[Device]
+# Aerox 9 Wireless and Aerox 9 Wireless WOW Edition, 2.4 GHz receiver.
+DeviceMatch=usb:1038:1858;usb:1038:1874
+DeviceType=mouse
+Driver=steelseries_aerox
+Name=SteelSeries Aerox 9 Wireless (2.4 GHz)
