@@ -1,0 +1,6 @@
+[Device]
+# Aerox 9 Wireless over Bluetooth LE. The WOW Edition ID is not known yet.
+DeviceMatch=bluetooth:0111:185a
+DeviceType=mouse
+Driver=steelseries_aerox
+Name=SteelSeries Aerox 9 Wireless (Bluetooth)
