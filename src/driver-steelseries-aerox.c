@@ -31,6 +31,13 @@
  * and the reply's first byte repeats the command. Replies are not cleared
  * between commands, so only the bytes a command defines are meaningful.
  *
+ * The firmware version (0x90) is the exception: its reply is the version
+ * as a NUL-terminated string, with no command byte.
+ *
+ * Over Bluetooth there is a single hidraw node, and the commands go to its
+ * report 4. Each reply then starts with the report ID, and writes behave
+ * like wired ones.
+ *
  * Through the 2.4 GHz receiver, writes only take effect with bit 6 of the
  * command byte set, and the receiver answers each one. Reads use the plain
  * command on both transports.
@@ -50,6 +57,8 @@
 #include "libratbag-data.h"
 
 #define AEROX_USAGE_PAGE		0xffc0
+/* Over Bluetooth the vendor interface is report 4 of the only hidraw node. */
+#define AEROX_BT_REPORT_ID		4
 #define AEROX_REPORT_SIZE		64
 #define AEROX_READ_TIMEOUT_MS		500
 
@@ -65,6 +74,7 @@
 #define AEROX_CMD_READ			0x80
 #define AEROX_CMD_RECEIVER		0x40
 #define AEROX_CMD_STARTUP_LIGHTING	0x27
+#define AEROX_CMD_FIRMWARE		0x90
 
 #define AEROX_FIELD_SIZE		5
 #define AEROX_NUM_SLOTS			20
@@ -137,6 +147,8 @@ static const uint16_t aerox_receiver_pids[] = {
 
 struct aerox_data {
 	bool receiver;
+	/* 0 over USB, AEROX_BT_REPORT_ID over Bluetooth. */
+	uint8_t report_id;
 	/* Last table read from or written to the device. */
 	uint8_t table[AEROX_TABLE_SIZE];
 	/* Startup lighting: rainbow flag, reactive flag. */
@@ -152,7 +164,45 @@ struct aerox_data {
 static int
 aerox_test_hidraw(struct ratbag_device *device)
 {
-	return ratbag_hidraw_get_usage_page(device, 0) == AEROX_USAGE_PAGE;
+	return ratbag_hidraw_get_usage_page(device, 0) == AEROX_USAGE_PAGE ||
+	       ratbag_hidraw_get_usage_page(device, AEROX_BT_REPORT_ID) == AEROX_USAGE_PAGE;
+}
+
+/*
+ * Wait up to timeout_ms for one input report and copy it to reply without
+ * the report ID. Returns the copied length, 0 for a report from another
+ * collection, or a negative error.
+ */
+static int
+aerox_recv(struct ratbag_device *device, int timeout_ms,
+	   uint8_t reply[AEROX_REPORT_SIZE])
+{
+	struct aerox_data *drv_data = ratbag_get_drv_data(device);
+	struct pollfd fds = { .fd = device->hidraw[0].fd, .events = POLLIN };
+	uint8_t buf[AEROX_REPORT_SIZE + 1];
+	size_t skip = drv_data->report_id ? 1 : 0;
+	int rc;
+
+	rc = poll(&fds, 1, timeout_ms);
+	if (rc < 0)
+		return -errno;
+	if (rc == 0)
+		return -ETIMEDOUT;
+
+	rc = read(fds.fd, buf, sizeof(buf));
+	if (rc < 0)
+		return -errno;
+
+	log_buf_raw(device->ratbag, "input report:  ", buf, rc);
+	if ((size_t)rc <= skip || (skip && buf[0] != drv_data->report_id))
+		return 0;
+
+	rc -= (int)skip;
+	if (rc > AEROX_REPORT_SIZE)
+		rc = AEROX_REPORT_SIZE;
+	memcpy(reply, &buf[skip], (size_t)rc);
+
+	return rc;
 }
 
 /* Discard pending input reports, waiting up to timeout_ms for each. */
@@ -173,7 +223,6 @@ static int
 aerox_wait_reply(struct ratbag_device *device, uint8_t cmd,
 		 uint8_t reply[AEROX_REPORT_SIZE])
 {
-	struct pollfd fds = { .fd = device->hidraw[0].fd, .events = POLLIN };
 	uint64_t end = now(CLOCK_MONOTONIC_RAW) / 1000000 + AEROX_READ_TIMEOUT_MS;
 
 	for (;;) {
@@ -183,17 +232,9 @@ aerox_wait_reply(struct ratbag_device *device, uint8_t cmd,
 		if (ms >= end)
 			return -ETIMEDOUT;
 
-		rc = poll(&fds, 1, (int)(end - ms));
+		rc = aerox_recv(device, (int)(end - ms), reply);
 		if (rc < 0)
-			return -errno;
-		if (rc == 0)
-			return -ETIMEDOUT;
-
-		rc = read(fds.fd, reply, AEROX_REPORT_SIZE);
-		if (rc < 0)
-			return -errno;
-
-		log_buf_raw(device->ratbag, "input report:  ", reply, rc);
+			return rc;
 		if (rc > 0 && reply[0] == cmd)
 			return rc;
 	}
@@ -202,8 +243,9 @@ aerox_wait_reply(struct ratbag_device *device, uint8_t cmd,
 static int
 aerox_send(struct ratbag_device *device, const uint8_t *cmd, size_t len)
 {
-	/* Report ID 0, then the 64-byte report. */
-	uint8_t buf[AEROX_REPORT_SIZE + 1] = { 0 };
+	struct aerox_data *drv_data = ratbag_get_drv_data(device);
+	/* Report ID, then the 64-byte report. */
+	uint8_t buf[AEROX_REPORT_SIZE + 1] = { drv_data->report_id };
 
 	if (len == 0 || len > AEROX_REPORT_SIZE)
 		return -EINVAL;
@@ -253,8 +295,12 @@ aerox_write(struct ratbag_device *device, const uint8_t *cmd, size_t len)
 	if (rc < 0)
 		return rc;
 
-	if (drv_data->receiver) {
-		/* The receiver confirms each write by echoing the command. */
+	if (drv_data->receiver || drv_data->report_id) {
+		/*
+		 * The receiver confirms each write by echoing the command, and
+		 * so does the mouse over Bluetooth. Waiting for the echo also
+		 * skips the pointer reports that share the Bluetooth node.
+		 */
 		rc = aerox_wait_reply(device, buf[0], reply);
 		if (rc < 0) {
 			log_error(device->ratbag,
@@ -270,6 +316,41 @@ aerox_write(struct ratbag_device *device, const uint8_t *cmd, size_t len)
 	msleep(10);
 
 	return 0;
+}
+
+/*
+ * The version is informational, so a missing or odd reply is not an error.
+ * Through the receiver 0x90 returns the receiver's own version instead of
+ * the mouse's, and 0xd0 only returns 40 ff, so the receiver gets no version.
+ */
+static void
+aerox_read_firmware(struct ratbag_device *device)
+{
+	struct aerox_data *drv_data = ratbag_get_drv_data(device);
+	uint8_t cmd[] = { AEROX_CMD_FIRMWARE };
+	uint8_t reply[AEROX_REPORT_SIZE];
+	int rc;
+
+	if (drv_data->receiver)
+		return;
+
+	aerox_drain(device, 0);
+
+	if (aerox_send(device, cmd, sizeof(cmd)) < 0)
+		return;
+	rc = aerox_recv(device, AEROX_READ_TIMEOUT_MS, reply);
+	if (rc <= 0)
+		return;
+
+	for (int i = 0; i < rc; i++) {
+		if (reply[i] == '\0') {
+			if (i > 0)
+				ratbag_device_set_firmware_version(device, (char *)reply);
+			return;
+		}
+		if ((reply[i] < '0' || reply[i] > '9') && reply[i] != '.')
+			return;
+	}
 }
 
 static unsigned int
@@ -645,6 +726,8 @@ aerox_probe(struct ratbag_device *device)
 		if (device->ids.product == aerox_receiver_pids[i])
 			drv_data->receiver = true;
 	}
+	if (ratbag_hidraw_get_usage_page(device, 0) != AEROX_USAGE_PAGE)
+		drv_data->report_id = AEROX_BT_REPORT_ID;
 	ratbag_set_drv_data(device, drv_data);
 
 	/* Both connections report the same USB name. The data files name them apart. */
@@ -685,6 +768,8 @@ aerox_probe(struct ratbag_device *device)
 		ratbag_led_set_mode_capability(led, RATBAG_LED_ON);
 		ratbag_led_set_mode_capability(led, RATBAG_LED_CYCLE);
 	}
+
+	aerox_read_firmware(device);
 
 	rc = aerox_read_buttons(profile);
 	if (rc == 0)
