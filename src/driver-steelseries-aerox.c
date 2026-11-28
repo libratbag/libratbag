@@ -55,6 +55,7 @@
 
 #define AEROX_CMD_ZONE_COLOR		0x21
 #define AEROX_CMD_ILLUMINATION		0x23
+#define AEROX_BRIGHTNESS_FULL		0x0f
 #define AEROX_CMD_REACTIVE		0x26
 #define AEROX_CMD_SHOW_STARTUP		0x22
 #define AEROX_CMD_BUTTONS		0x2a
@@ -140,7 +141,10 @@ struct aerox_data {
 	uint8_t table[AEROX_TABLE_SIZE];
 	/* Startup lighting: rainbow flag, reactive flag. */
 	uint8_t startup[2];
-	/* Illumination settings: 0f 01, Smart Illumination flag, 00, dim timer in ms (24-bit LE). */
+	/*
+	 * Illumination settings: brightness (0f is full, 00 is off), 01,
+	 * Smart Illumination flag, 00, dim timer in ms (24-bit LE).
+	 */
 	uint8_t illumination[7];
 	bool reactive;
 };
@@ -610,7 +614,12 @@ aerox_read_leds(struct ratbag_profile *profile)
 	drv_data->reactive = reply[1] != 0;
 
 	ratbag_profile_for_each_led(profile, led) {
-		led->mode = drv_data->startup[0] ? RATBAG_LED_CYCLE : RATBAG_LED_ON;
+		if (!drv_data->illumination[0])
+			led->mode = RATBAG_LED_OFF;
+		else if (drv_data->startup[0])
+			led->mode = RATBAG_LED_CYCLE;
+		else
+			led->mode = RATBAG_LED_ON;
 	}
 
 	return 0;
@@ -807,11 +816,15 @@ aerox_write_leds(struct ratbag_profile *profile)
 	struct aerox_data *drv_data = ratbag_get_drv_data(device);
 	struct ratbag_led *led;
 	uint8_t rainbow = 0;
+	uint8_t brightness;
+	bool lit = false;
 	int rc;
 
 	ratbag_profile_for_each_led(profile, led) {
 		if (led->mode == RATBAG_LED_CYCLE)
 			rainbow = 1;
+		if (led->mode != RATBAG_LED_OFF)
+			lit = true;
 	}
 
 	/*
@@ -819,16 +832,28 @@ aerox_write_leds(struct ratbag_profile *profile)
 	 * Smart Illumination while the mouse moves, reactive lighting on
 	 * clicks. Switch them off so the mouse shows what was set. The dim
 	 * timer is kept.
+	 *
+	 * Brightness 0 hides every zone color, the way SteelSeries GG
+	 * disables illumination. Zone colors can't be read back, so a read
+	 * only sees the LEDs as off when brightness is 0. Set it to 0 when
+	 * every zone is off. When a zone is lit, restore full brightness if
+	 * it is 0, and keep a brightness set in GG otherwise.
 	 */
-	if (drv_data->illumination[2]) {
+	brightness = drv_data->illumination[0];
+	if (!lit)
+		brightness = 0;
+	else if (!brightness)
+		brightness = AEROX_BRIGHTNESS_FULL;
+
+	if (drv_data->illumination[2] || brightness != drv_data->illumination[0]) {
 		uint8_t cmd[1 + sizeof(drv_data->illumination)] = { AEROX_CMD_ILLUMINATION };
 
+		drv_data->illumination[0] = brightness;
+		drv_data->illumination[2] = 0;
 		memcpy(&cmd[1], drv_data->illumination, sizeof(drv_data->illumination));
-		cmd[3] = 0;
 		rc = aerox_write(device, cmd, sizeof(cmd));
 		if (rc < 0)
 			return rc;
-		drv_data->illumination[2] = 0;
 	}
 
 	if (drv_data->reactive) {
