@@ -834,6 +834,8 @@ class RatbagdMacro(metaclass=MetaRatbag):
 
         for i in range(libratbag.ratbag_button_macro_get_num_events(macro_object)):
             type = libratbag.ratbag_button_macro_get_event_type(macro_object, i)
+            if type == RatbagdButton.Macro.NONE:
+                break
             value = None
             if type == RatbagdButton.Macro.WAIT:
                 value = libratbag.ratbag_button_macro_get_event_timeout(macro_object, i)
