@@ -2050,6 +2050,7 @@ int hidpp20_adjustable_report_rate_set_report_rate(struct hidpp20_device *device
 #define HIDPP20_PROFILE_V7_POWERSAVE_OFFSET	44
 #define HIDPP20_PROFILE_V7_POWEROFF_OFFSET		46
 #define HIDPP20_PROFILE_V7_BUTTONS_OFFSET		48
+#define HIDPP20_PROFILE_V7_LIGHTING_OFFSET		0xD0
 
 union hidpp20_internal_profile {
 	uint8_t data[HIDPP20_PROFILE_SIZE];
@@ -2555,7 +2556,7 @@ hidpp20_onboard_profiles_allocate(struct hidpp20_device *device,
 	profiles->num_rom_profiles = info.profile_count_oob;
 	profiles->num_buttons = min(info.button_count, 16);
 	profiles->num_modes = HIDPP20_DPI_COUNT;
-	profiles->num_leds = info.profile_format_id == HIDPP20_PROFILE_FORMAT_V7 ? 0 : HIDPP20_LED_COUNT;
+	profiles->num_leds = HIDPP20_LED_COUNT;
 	profiles->has_g_shift = (info.mechanical_layout & 0x03) == 0x02;
 	profiles->has_dpi_shift = ((info.mechanical_layout & 0x0c) >> 2) == 0x02;
 	profiles->active_profile_index = active_profile_index;
@@ -3046,6 +3047,23 @@ hidpp20_onboard_profiles_parse_profile(struct hidpp20_device *device,
 		hidpp20_buttons_to_cpu(device, profiles_list, profile,
 				      (union hidpp20_button_binding *)(data + HIDPP20_PROFILE_V7_BUTTONS_OFFSET),
 				      profiles_list->num_buttons);
+
+		/* Lighting: four 11-byte records at 0xD0 - zone 0/1 primary
+		 * then zone 0/1 passive, the same record layout the older
+		 * formats use (struct hidpp20_internal_led). Verified on a
+		 * retail G305 X SUPERLIGHT; effects outside the known set
+		 * (e.g. the factory 0x18/0x19 records) are preserved
+		 * verbatim by read_led/write_led's default path. */
+		for (i = 0; i < profiles_list->num_leds; i++) {
+			struct hidpp20_internal_led rec;
+
+			memcpy(&rec, data + HIDPP20_PROFILE_V7_LIGHTING_OFFSET + i * 11, sizeof(rec));
+			hidpp20_onboard_profiles_read_led(&profile->leds[i], rec);
+			memcpy(&rec, data + HIDPP20_PROFILE_V7_LIGHTING_OFFSET + HIDPP20_LED_COUNT * 11 + i * 11,
+			       sizeof(rec));
+			hidpp20_onboard_profiles_read_led(&profile->alt_leds[i], rec);
+		}
+
 		free(profile->raw_data);
 		profile->raw_data = data;
 		data = NULL;
@@ -3281,6 +3299,21 @@ hidpp20_onboard_profiles_write_profile(struct hidpp20_device *device,
 		hidpp20_buttons_from_cpu(profile,
 					(union hidpp20_button_binding *)(data + HIDPP20_PROFILE_V7_BUTTONS_OFFSET),
 					profiles_list->num_buttons);
+
+		/* Lighting records at 0xD0, same layout as the parse side.
+		 * As with the older formats we mirror the current led into
+		 * the passive records: libratbag has no separate UI for the
+		 * passive state. */
+		for (i = 0; i < profiles_list->num_leds; i++) {
+			struct hidpp20_internal_led rec;
+
+			hidpp20_onboard_profiles_write_led(&rec, &profile->leds[i]);
+			memcpy(data + HIDPP20_PROFILE_V7_LIGHTING_OFFSET + i * 11, &rec, sizeof(rec));
+			hidpp20_onboard_profiles_write_led(&rec, &profile->leds[i]);
+			memcpy(data + HIDPP20_PROFILE_V7_LIGHTING_OFFSET + HIDPP20_LED_COUNT * 11 + i * 11,
+			       &rec, sizeof(rec));
+		}
+
 		/* A ROM fallback must be copied to flash even when unmodified. */
 		if (profile->address == sector &&
 		    !memcmp(data, profile->raw_data, sector_size - 2))
