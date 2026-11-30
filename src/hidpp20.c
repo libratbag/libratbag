@@ -3031,11 +3031,16 @@ hidpp20_onboard_profiles_parse_profile(struct hidpp20_device *device,
 	}
 
 	if (profiles_list->profile_format == HIDPP20_PROFILE_FORMAT_V7) {
-		if (data[0] > 6 || data[1] >= HIDPP20_DPI_COUNT)
+		if (data[0] > 6 || data[1] > 6 || data[2] >= HIDPP20_DPI_COUNT)
 			return -EPROTO;
 		profile->report_rate = 125U << data[0];
-		profile->default_dpi = data[1];
-		profile->switched_dpi = data[2];
+		/* Format-7 header: [0]=wireless rate index, [1]=wired rate
+		 * index (both 125Hz<<idx), [2]=default DPI level index,
+		 * [3]=shift level index. Verified on retail hardware: an
+		 * earlier parse read data[1] as the default level, which is
+		 * the wired-rate byte. */
+		profile->default_dpi = data[2];
+		profile->switched_dpi = data[3];
 		profile->powersave_timeout = get_unaligned_le_u16(data + HIDPP20_PROFILE_V7_POWERSAVE_OFFSET);
 		profile->poweroff_timeout = get_unaligned_le_u16(data + HIDPP20_PROFILE_V7_POWEROFF_OFFSET);
 		for (i = 0; i < HIDPP20_DPI_COUNT; i++) {
@@ -3288,8 +3293,8 @@ hidpp20_onboard_profiles_write_profile(struct hidpp20_device *device,
 			return -EINVAL;
 		memcpy(data, profile->raw_data, sector_size);
 		data[0] = rate;
-		data[1] = profile->default_dpi;
-		data[2] = profile->switched_dpi;
+		data[2] = profile->default_dpi;
+		data[3] = profile->switched_dpi;
 		for (i = 0; i < HIDPP20_DPI_COUNT; i++) {
 			uint8_t *dpi = data + HIDPP20_PROFILE_V7_DPI_OFFSET + HIDPP20_PROFILE_V7_DPI_STRIDE * i;
 
