@@ -23,9 +23,9 @@
 #include "config.h"
 
 #include <errno.h>
+#include <linux/input-event-codes.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "libratbag-enums.h"
@@ -38,7 +38,8 @@
  * layouts were determined by recording the official Windows application while
  * changing one setting at a time:
  *
- *   0x04 - DPI stages and the currently active stage
+ *   0x04 - DPI stages, active stage and sensor options
+ *   0x05 - power settings and debounce (wired)
  *   0x06 - USB polling rate
  *   0x08 - programmable button assignments
  *
@@ -46,25 +47,24 @@
  * stores a complete settings block, rather than changing only one field.
  */
 #define TANTO_REPORT_DPI 0x04
+#define TANTO_REPORT_POWER 0x05
 #define TANTO_REPORT_RATE 0x06
 #define TANTO_REPORT_BUTTONS 0x08
-#define TANTO_NUM_RESOLUTIONS 7
-#define TANTO_NUM_BUTTONS 6
+#define TANTO_RATE_REPORT_SIZE 9
+#define TANTO_WIRED_PID 0x3005
+#define TANTO_DEBOUNCE_MIN 4
+#define TANTO_DEBOUNCE_MAX 50
+#define TANTO_DEBOUNCE_STEP 2
+
+DEFINE_TRIVIAL_CLEANUP_FUNC(struct ratbag_profile *, ratbag_profile_unref);
 
 /*
- * The device does not return its current configuration on Linux: GET_FEATURE
- * times out. We therefore keep local copies of the last settings known to this
- * driver and modify those copies before sending complete reports to the mouse.
+ * These are captured Main profile defaults, not hardware readback. The last
+ * stage starts disabled and has no programmed DPI value in the template.
  */
-struct tanto_data {
-	uint8_t dpi[52];
-	uint8_t buttons[59];
-};
-
-/* Values exposed to ratbagctl/Piper. */
 static const unsigned int tanto_rates[] = { 125, 250, 500, 1000 };
 static const unsigned int tanto_default_dpi[] = {
-	800, 1600, 2400, 3200, 4800, 7200, 12000,
+	800, 1600, 2400, 3200, 4800, 7200, 12000, 0,
 };
 
 /*
@@ -76,10 +76,9 @@ static const unsigned int tanto_default_dpi[] = {
 static const uint8_t tanto_button_entries[] = { 0, 1, 2, 6, 7, 3 };
 
 /*
- * Complete default reports captured from the official software. Some bytes
- * are still unknown, so the driver starts with these safe templates and only
- * replaces fields whose meanings have been confirmed. This prevents a DPI or
- * button change from accidentally zeroing unrelated onboard settings.
+ * Complete reports captured from the official software. Keep unexposed bytes
+ * from these templates; a write may replace settings made outside libratbag
+ * in the same report. Never send a template on probe or to an unrelated block.
  */
 static const uint8_t tanto_default_dpi_report[52] = {
 	0x04, 0x38, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00,
@@ -94,12 +93,17 @@ static const uint8_t tanto_default_dpi_report[52] = {
 static const uint8_t tanto_default_button_report[59] = {
 	0x08, 0x3b, 0x01, 0x02, 0x00, 0x00, 0x03, 0x00,
 	0x00, 0x04, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x3c,
-	0x00, 0x00, 0x0d, 0x00, 0x00, 0x06, 0x00, 0x00,
-	0x05, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x01, 0x00,
+	0x00, 0x00, 0x0d, 0x00, 0x00, 0x01, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x01, 0x00,
 	0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01,
 	0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
 	0x01, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x09, 0x00,
-	0x00, 0x00, 0xc0,
+	0x00, 0x00, 0xb7,
+};
+
+static const uint8_t tanto_default_power_report[13] = {
+	TANTO_REPORT_POWER, 0x0f, 0x01, 0x00, 0x03, 0xa8, 0x00,
+	0x00, 0xff, 0x01, 0x04, 0x01, 0xaf,
 };
 
 /*
@@ -123,30 +127,46 @@ static const uint8_t tanto_dpi_codes[220] = {
 };
 
 static void
-tanto_checksum(uint8_t *report, size_t checksum_offset)
+tanto_checksum(uint8_t *report, size_t size)
 {
+	size_t checksum_offset = size - 2;
 	unsigned int sum = 0;
 
-	/*
-	 * Reports 0x04 and 0x08 end with a two-byte, big-endian sum. The fixed
-	 * three-byte header is excluded, matching the official application.
-	 */
+	/* Big-endian sum of the payload, excluding the three-byte header. */
 	for (size_t i = 3; i < checksum_offset; i++)
 		sum += report[i];
 	report[checksum_offset] = (sum >> 8) & 0xff;
 	report[checksum_offset + 1] = sum & 0xff;
 }
 
+static bool
+tanto_is_wired(const struct ratbag_device *device)
+{
+	return device->ids.product == TANTO_WIRED_PID;
+}
+
 static int
 tanto_test_hidraw(struct ratbag_device *device)
 {
-	/*
-	 * A Tanto appears as several /dev/hidraw nodes. Select the configuration
-	 * interface by requiring all three reports used by this backend.
-	 */
+	_cleanup_(udev_device_unrefp) struct udev_device *hidraw =
+		udev_device_new_from_subsystem_sysname(device->ratbag->udev, "hidraw",
+						      device->hidraw[0].sysname);
+	struct udev_device *interface;
+	const char *number;
+
+	if (!hidraw)
+		return 0;
+	interface = udev_device_get_parent_with_subsystem_devtype(hidraw, "usb", "usb_interface");
+	if (!interface)
+		return 0;
+	number = udev_device_get_sysattr_value(interface, "bInterfaceNumber");
+	if (!number || !streq(number, "02"))
+		return 0;
+
 	return ratbag_hidraw_has_report(device, TANTO_REPORT_DPI) &&
 	       ratbag_hidraw_has_report(device, TANTO_REPORT_RATE) &&
-	       ratbag_hidraw_has_report(device, TANTO_REPORT_BUTTONS);
+	       ratbag_hidraw_has_report(device, TANTO_REPORT_BUTTONS) &&
+	       (!tanto_is_wired(device) || ratbag_hidraw_has_report(device, TANTO_REPORT_POWER));
 }
 
 static int
@@ -155,66 +175,68 @@ tanto_set_feature(struct ratbag_device *device, uint8_t *report, size_t size)
 	/* report[0] is both the HID report ID and the first transmitted byte. */
 	int rc = ratbag_hidraw_set_feature_report(device, report[0], report, size);
 
-	/* A short transfer is not success: the mouse requires the whole report. */
-	if (rc < 0)
-		return rc;
-	return rc == (int)size ? 0 : -EIO;
+	if (rc == (int)size)
+		return 0;
+	log_error(device->ratbag, "%s: Feature report %#04x wrote %d (expected %zu)\n",
+		  device->name, report[0], rc, size);
+	return rc < 0 ? rc : -EIO;
 }
+
+#define TANTO_DPI_LOW_STEP 50
+#define TANTO_DPI_LOW_COUNT 200
+#define TANTO_DPI_HIGH_STEP 100
+#define TANTO_DPI_LOW_MAX (TANTO_DPI_LOW_STEP * TANTO_DPI_LOW_COUNT)
 
 static int
 tanto_encode_dpi(unsigned int dpi, uint8_t *code, uint8_t *high_range)
 {
 	unsigned int index;
 
-	/* The UI uses 50-DPI steps through 10000 and 100-DPI steps above it. */
-	if (dpi < 200 || dpi > 12000)
+	if (dpi < TANTO_DPI_LOW_STEP)
 		return -EINVAL;
-	if (dpi <= 10000) {
-		if (dpi % 50)
+	if (dpi <= TANTO_DPI_LOW_MAX) {
+		if (dpi % TANTO_DPI_LOW_STEP)
 			return -EINVAL;
-		index = dpi / 50;
+		index = dpi / TANTO_DPI_LOW_STEP;
 	} else {
-		if (dpi % 100)
+		if (dpi % TANTO_DPI_HIGH_STEP)
 			return -EINVAL;
-		index = dpi / 100 + 100;
+		index = TANTO_DPI_LOW_COUNT + (dpi - TANTO_DPI_LOW_MAX) / TANTO_DPI_HIGH_STEP;
 	}
-	/* Values above 10000 also require a separate per-stage flag. */
+	if (index > ARRAY_LENGTH(tanto_dpi_codes))
+		return -EINVAL;
 	*code = tanto_dpi_codes[index - 1];
-	*high_range = index > 200;
+	*high_range = index > TANTO_DPI_LOW_COUNT;
 	return 0;
 }
 
 static void
 tanto_init_button(struct ratbag_button *button, unsigned int index)
 {
-	/*
-	 * Since settings cannot be read back, expose the known factory assignments.
-	 * Both side buttons map to mouse buttons 5 and 4 respectively.
-	 */
 	static const struct ratbag_button_action defaults[] = {
-		{ .type = RATBAG_BUTTON_ACTION_TYPE_BUTTON, .action.button = 1 },
-		{ .type = RATBAG_BUTTON_ACTION_TYPE_BUTTON, .action.button = 2 },
-		{ .type = RATBAG_BUTTON_ACTION_TYPE_BUTTON, .action.button = 3 },
-		{ .type = RATBAG_BUTTON_ACTION_TYPE_BUTTON, .action.button = 5 },
-		{ .type = RATBAG_BUTTON_ACTION_TYPE_BUTTON, .action.button = 4 },
-		{ .type = RATBAG_BUTTON_ACTION_TYPE_SPECIAL,
-		  .action.special = RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_CYCLE_UP },
+		BUTTON_ACTION_BUTTON(1),
+		BUTTON_ACTION_BUTTON(2),
+		BUTTON_ACTION_BUTTON(3),
+		BUTTON_ACTION_NONE,
+		BUTTON_ACTION_NONE,
+		BUTTON_ACTION_SPECIAL(RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_CYCLE_UP),
 	};
 
 	/* Limit clients to the action families this backend can safely encode. */
 	ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_NONE);
 	ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_BUTTON);
 	ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_SPECIAL);
+	ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_KEY);
 	ratbag_button_set_action(button, &defaults[index]);
 }
 
 static int
 tanto_probe(struct ratbag_device *device)
 {
-	struct tanto_data *data;
-	struct ratbag_profile *profile;
+	_cleanup_(ratbag_profile_unrefp) struct ratbag_profile *profile = NULL;
 	struct ratbag_resolution *resolution;
 	struct ratbag_button *button;
+	unsigned int dpis[ARRAY_LENGTH(tanto_dpi_codes)];
 	int rc;
 
 	/* Find and open the one HID interface that carries configuration reports. */
@@ -222,15 +244,8 @@ tanto_probe(struct ratbag_device *device)
 	if (rc)
 		return rc;
 
-	/* Initialize the local report images used for later read-modify-write. */
-	data = zalloc(sizeof(*data));
-	memcpy(data->dpi, tanto_default_dpi_report, sizeof(data->dpi));
-	memcpy(data->buttons, tanto_default_button_report, sizeof(data->buttons));
-	ratbag_set_drv_data(device, data);
-
-	/* The vendor UI exposes one profile, seven DPI stages and six buttons. */
-	ratbag_device_init_profiles(device, 1, TANTO_NUM_RESOLUTIONS,
-				    TANTO_NUM_BUTTONS, 0);
+	ratbag_device_init_profiles(device, 1, ARRAY_LENGTH(tanto_default_dpi),
+				    ARRAY_LENGTH(tanto_button_entries), 0);
 	profile = ratbag_device_get_profile(device, 0);
 	profile->is_active = true;
 	profile->is_enabled = true;
@@ -240,13 +255,30 @@ tanto_probe(struct ratbag_device *device)
 	ratbag_profile_set_report_rate_list(profile, tanto_rates,
 					    ARRAY_LENGTH(tanto_rates));
 
+	/* Don't add new sensor/power controls on the unverified receiver path. */
+	if (tanto_is_wired(device)) {
+		unsigned int debounces[(TANTO_DEBOUNCE_MAX - TANTO_DEBOUNCE_MIN) /
+				       TANTO_DEBOUNCE_STEP + 1];
+
+		for (size_t i = 0; i < ARRAY_LENGTH(debounces); i++)
+			debounces[i] = TANTO_DEBOUNCE_MIN + i * TANTO_DEBOUNCE_STEP;
+		profile->angle_snapping = tanto_default_dpi_report[3];
+		profile->debounce = tanto_default_power_report[10] * TANTO_DEBOUNCE_STEP;
+		ratbag_profile_set_debounce_list(profile, debounces, ARRAY_LENGTH(debounces));
+	}
+
+	for (size_t i = 0; i < TANTO_DPI_LOW_COUNT; i++)
+		dpis[i] = (i + 1) * TANTO_DPI_LOW_STEP;
+	for (size_t i = TANTO_DPI_LOW_COUNT; i < ARRAY_LENGTH(dpis); i++)
+		dpis[i] = TANTO_DPI_LOW_MAX + (i + 1 - TANTO_DPI_LOW_COUNT) * TANTO_DPI_HIGH_STEP;
+
 	ratbag_profile_for_each_resolution(profile, resolution) {
 		resolution->dpi_x = resolution->dpi_y =
 			tanto_default_dpi[resolution->index];
-		/* The captured factory profile used stage 2 (1600 DPI). */
-		resolution->is_active = resolution->index == 1;
-		resolution->is_default = resolution->index == 1;
-		ratbag_resolution_set_dpi_list_from_range(resolution, 200, 12000);
+		resolution->is_active = resolution->index + 1 == tanto_default_dpi_report[24];
+		resolution->is_default = resolution->is_active;
+		resolution->is_disabled = !(tanto_default_dpi_report[5] & (1 << resolution->index));
+		ratbag_resolution_set_dpi_list(resolution, dpis, ARRAY_LENGTH(dpis));
 		ratbag_resolution_set_cap(resolution, RATBAG_RESOLUTION_CAP_DISABLE);
 	}
 
@@ -257,10 +289,12 @@ tanto_probe(struct ratbag_device *device)
 }
 
 static int
-tanto_write_rate(struct ratbag_device *device, unsigned int hz)
+tanto_prepare_rate(unsigned int hz, uint8_t report[TANTO_RATE_REPORT_SIZE])
 {
+	static const uint8_t template[TANTO_RATE_REPORT_SIZE] = {
+		TANTO_REPORT_RATE, TANTO_RATE_REPORT_SIZE, 0x01,
+	};
 	uint8_t interval;
-	uint8_t report[] = { 0x06, 0x09, 0x01, 0, 0, 0, 0, 0, 0 };
 
 	if (hz != 125 && hz != 250 && hz != 500 && hz != 1000)
 		return -EINVAL;
@@ -268,138 +302,212 @@ tanto_write_rate(struct ratbag_device *device, unsigned int hz)
 	 * The packet stores the report interval in milliseconds and its one's
 	 * complement. Example: 500 Hz -> interval 2 -> bytes 02 fd.
 	 */
+	memcpy(report, template, sizeof(template));
 	interval = 1000 / hz;
 	report[3] = interval;
 	report[4] = interval ^ 0xff;
-	return tanto_set_feature(device, report, sizeof(report));
+	return 0;
 }
 
 static int
-tanto_write_dpi(struct ratbag_device *device, struct ratbag_profile *profile)
+tanto_prepare_dpi(struct ratbag_profile *profile, uint8_t report[sizeof(tanto_default_dpi_report)])
 {
-	struct tanto_data *data = ratbag_get_drv_data(device);
 	struct ratbag_resolution *resolution;
 	uint8_t enabled = 0;
 	unsigned int active = 0;
-	int rc;
 
+	memcpy(report, tanto_default_dpi_report, sizeof(tanto_default_dpi_report));
+	if (profile->angle_snapping_dirty || profile->angle_snapping != -1) {
+		if (profile->angle_snapping != 0 && profile->angle_snapping != 1)
+			return -EINVAL;
+		report[3] = profile->angle_snapping;
+	}
 	ratbag_profile_for_each_resolution(profile, resolution) {
+		unsigned int index = resolution->index;
 		uint8_t code, high_range;
+		int rc;
 
-		rc = tanto_encode_dpi(resolution->dpi_x, &code, &high_range);
-		if (rc)
-			return rc;
 		/* The hardware supports one DPI value per stage, not separate X/Y. */
 		if (resolution->dpi_x != resolution->dpi_y)
 			return -EINVAL;
-		data->dpi[8 + resolution->index] = code;
-		data->dpi[16 + resolution->index] = high_range;
-		/* Bit N in byte 5 enables or disables DPI stage N. */
-		if (!resolution->is_disabled)
-			enabled |= 1 << resolution->index;
-		/* The active stage is stored later as a one-based number. */
-		if (resolution->is_active)
-			active = resolution->index;
-	}
-	/* Reject an unusable profile or an active stage that was disabled. */
-	if (!enabled || !(enabled & (1 << active)))
-		return -EINVAL;
-	data->dpi[5] = enabled;
-	data->dpi[24] = active + 1;
-	tanto_checksum(data->dpi, 50);
-	return tanto_set_feature(device, data->dpi, sizeof(data->dpi));
-}
-
-static int
-tanto_encode_button(const struct ratbag_button_action *action, uint8_t out[3])
-{
-	/* Every programmable-button action occupies exactly three bytes. */
-	memset(out, 0, 3);
-	switch (action->type) {
-	case RATBAG_BUTTON_ACTION_TYPE_NONE:
-		out[0] = 0x01;
-		return 0;
-	case RATBAG_BUTTON_ACTION_TYPE_BUTTON:
-		/* Standard mouse buttons 1..5 are encoded as values 2..6. */
-		if (action->action.button < 1 || action->action.button > 5)
-			return -ENOTSUP;
-		out[0] = action->action.button + 1;
-		return 0;
-	case RATBAG_BUTTON_ACTION_TYPE_SPECIAL:
-		/* 0x0d is "DPI in cycle" in the Fury application. */
-		if (action->action.special == RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_CYCLE_UP) {
-			out[0] = 0x0d;
-			return 0;
-		}
-		return -ENOTSUP;
-	default:
-		return -ENOTSUP;
-	}
-}
-
-static int
-tanto_write_buttons(struct ratbag_device *device, struct ratbag_profile *profile)
-{
-	struct tanto_data *data = ratbag_get_drv_data(device);
-	struct ratbag_button *button;
-	bool dirty = false;
-
-	ratbag_profile_for_each_button(profile, button) {
-		uint8_t encoded[3];
-		unsigned int offset;
-		int rc;
-
-		/* Preserve unchanged physical and unknown protocol entries. */
-		if (!button->dirty)
+		if (!resolution->dpi_x && resolution->is_disabled)
 			continue;
-		rc = tanto_encode_button(&button->action, encoded);
+		rc = tanto_encode_dpi(resolution->dpi_x, &code, &high_range);
 		if (rc)
 			return rc;
-		offset = 3 + tanto_button_entries[button->index] * 3;
-		memcpy(&data->buttons[offset], encoded, sizeof(encoded));
-		dirty = true;
+		report[8 + index] = code;
+		report[16 + index] = high_range;
+		/* Bit N in byte 5 enables or disables DPI stage N. */
+		if (!resolution->is_disabled)
+			enabled |= 1 << index;
+		if (resolution->is_active)
+			active = index + 1;
 	}
-	/* Avoid sending a button report when only another setting changed. */
-	if (!dirty)
-		return 0;
-	tanto_checksum(data->buttons, 57);
-	return tanto_set_feature(device, data->buttons, sizeof(data->buttons));
+	/* Reject an unusable profile or an active stage that was disabled. */
+	if (!active || !(enabled & (1 << (active - 1))))
+		return -EINVAL;
+	report[5] = enabled;
+	report[24] = active;
+	tanto_checksum(report, sizeof(tanto_default_dpi_report));
+	return 0;
+}
+
+static int
+tanto_prepare_power(int debounce, uint8_t report[sizeof(tanto_default_power_report)])
+{
+	if (debounce < TANTO_DEBOUNCE_MIN || debounce > TANTO_DEBOUNCE_MAX ||
+	    debounce % TANTO_DEBOUNCE_STEP)
+		return -EINVAL;
+
+	/* libratbag can't edit the sleep/hibernation fields, so retain Main. */
+	memcpy(report, tanto_default_power_report, sizeof(tanto_default_power_report));
+	report[10] = debounce / TANTO_DEBOUNCE_STEP;
+	tanto_checksum(report, sizeof(tanto_default_power_report));
+	return 0;
+}
+
+static int
+tanto_encode_button(const struct ratbag_button_action *action)
+{
+	static const uint8_t mouse[] = { 0, 0x02, 0x03, 0x04, 0x05, 0x06 };
+	static const struct {
+		enum ratbag_button_action_special action;
+		uint8_t code;
+	} special[] = {
+		{ RATBAG_BUTTON_ACTION_SPECIAL_DOUBLECLICK, 0x07 },
+		{ RATBAG_BUTTON_ACTION_SPECIAL_WHEEL_UP, 0x09 },
+		{ RATBAG_BUTTON_ACTION_SPECIAL_WHEEL_DOWN, 0x0a },
+		{ RATBAG_BUTTON_ACTION_SPECIAL_WHEEL_LEFT, 0x0b },
+		{ RATBAG_BUTTON_ACTION_SPECIAL_WHEEL_RIGHT, 0x0c },
+		{ RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_CYCLE_UP, 0x0d },
+		{ RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_UP, 0x0e },
+		{ RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_DOWN, 0x0f },
+	};
+	static const uint8_t keys[] = {
+		[KEY_MEDIA] = 0x15, [KEY_PREVIOUSSONG] = 0x16, [KEY_NEXTSONG] = 0x17,
+		[KEY_PLAYPAUSE] = 0x18, [KEY_STOPCD] = 0x19, [KEY_MUTE] = 0x1a,
+		[KEY_VOLUMEUP] = 0x1b, [KEY_VOLUMEDOWN] = 0x1c, [KEY_CALC] = 0x1d,
+		[KEY_EMAIL] = 0x1e, [KEY_FORWARD] = 0x20, [KEY_BACK] = 0x21,
+		[KEY_STOP] = 0x22, [KEY_FILE] = 0x23, [KEY_REFRESH] = 0x24,
+		[KEY_HOMEPAGE] = 0x25, [KEY_SEARCH] = 0x26,
+	};
+	unsigned int index;
+
+	switch (action->type) {
+	case RATBAG_BUTTON_ACTION_TYPE_NONE:
+		return 0x01;
+	case RATBAG_BUTTON_ACTION_TYPE_BUTTON:
+		index = action->action.button;
+		if (index < ARRAY_LENGTH(mouse) && mouse[index])
+			return mouse[index];
+		break;
+	case RATBAG_BUTTON_ACTION_TYPE_SPECIAL:
+		for (size_t i = 0; i < ARRAY_LENGTH(special); i++) {
+			if (action->action.special == special[i].action)
+				return special[i].code;
+		}
+		break;
+	case RATBAG_BUTTON_ACTION_TYPE_KEY:
+		index = action->action.key;
+		if (index < ARRAY_LENGTH(keys) && keys[index])
+			return keys[index];
+		break;
+	default:
+		break;
+	}
+	return -ENOTSUP;
+}
+
+static int
+tanto_prepare_buttons(struct ratbag_profile *profile, uint8_t report[sizeof(tanto_default_button_report)])
+{
+	struct ratbag_button *button;
+
+	memcpy(report, tanto_default_button_report, sizeof(tanto_default_button_report));
+	ratbag_profile_for_each_button(profile, button) {
+		unsigned int offset = 3 + tanto_button_entries[button->index] * 3;
+		int code = tanto_encode_button(&button->action);
+
+		if (code < 0)
+			return code;
+		/* All supported actions have zero parameter bytes in the template. */
+		report[offset] = code;
+	}
+	tanto_checksum(report, sizeof(tanto_default_button_report));
+	return 0;
 }
 
 static int
 tanto_commit(struct ratbag_device *device)
 {
-	struct ratbag_profile *profile = ratbag_device_get_profile(device, 0);
+	_cleanup_(ratbag_profile_unrefp) struct ratbag_profile *profile =
+		ratbag_device_get_profile(device, 0);
 	struct ratbag_resolution *resolution;
-	bool dpi_dirty = false;
+	struct ratbag_button *button;
+	uint8_t dpi[sizeof(tanto_default_dpi_report)];
+	uint8_t power[sizeof(tanto_default_power_report)];
+	uint8_t rate[TANTO_RATE_REPORT_SIZE];
+	uint8_t buttons[sizeof(tanto_default_button_report)];
+	bool dpi_dirty = profile->angle_snapping_dirty;
+	bool buttons_dirty = false;
 	int rc;
 
-	/* libratbag calls commit after the client marks profile data as changed. */
 	if (!profile->dirty)
 		return 0;
 
-	/* Polling rate has its own small report and is safe to send independently. */
-	rc = tanto_write_rate(device, profile->hz);
-	if (rc)
-		return rc;
+	if (!tanto_is_wired(device) && (profile->angle_snapping_dirty || profile->debounce_dirty))
+		return -ENOTSUP;
 	ratbag_profile_for_each_resolution(profile, resolution)
 		dpi_dirty |= resolution->dirty;
-	/* DPI and button reports are sent only when their fields were edited. */
+	ratbag_profile_for_each_button(profile, button)
+		buttons_dirty |= button->dirty;
+
+	/* Preflight every modified block before starting a non-atomic write. */
 	if (dpi_dirty) {
-		rc = tanto_write_dpi(device, profile);
+		rc = tanto_prepare_dpi(profile, dpi);
 		if (rc)
 			return rc;
 	}
-	return tanto_write_buttons(device, profile);
-}
+	if (profile->debounce_dirty) {
+		rc = tanto_prepare_power(profile->debounce, power);
+		if (rc)
+			return rc;
+	}
+	if (profile->rate_dirty) {
+		rc = tanto_prepare_rate(profile->hz, rate);
+		if (rc)
+			return rc;
+	}
+	if (buttons_dirty) {
+		rc = tanto_prepare_buttons(profile, buttons);
+		if (rc)
+			return rc;
+	}
 
-static void
-tanto_remove(struct ratbag_device *device)
-{
-	/* Release both the driver's private report images and the hidraw handle. */
-	free(ratbag_get_drv_data(device));
-	ratbag_set_drv_data(device, NULL);
-	ratbag_close_hidraw(device);
+	/* On failure, leave only the unconfirmed blocks dirty for a retry. */
+	if (dpi_dirty) {
+		rc = tanto_set_feature(device, dpi, sizeof(dpi));
+		if (rc)
+			return rc;
+		profile->angle_snapping_dirty = false;
+		ratbag_profile_for_each_resolution(profile, resolution)
+			resolution->dirty = false;
+	}
+	if (profile->debounce_dirty) {
+		rc = tanto_set_feature(device, power, sizeof(power));
+		if (rc)
+			return rc;
+		profile->debounce_dirty = false;
+	}
+	if (profile->rate_dirty) {
+		rc = tanto_set_feature(device, rate, sizeof(rate));
+		if (rc)
+			return rc;
+		profile->rate_dirty = false;
+	}
+	if (buttons_dirty)
+		return tanto_set_feature(device, buttons, sizeof(buttons));
+	return 0;
 }
 
 struct ratbag_driver tanto_driver = {
@@ -407,6 +515,6 @@ struct ratbag_driver tanto_driver = {
 	.name = "Fury Tanto T4",
 	.id = "tanto",
 	.probe = tanto_probe,
-	.remove = tanto_remove,
+	.remove = ratbag_close_hidraw,
 	.commit = tanto_commit,
 };

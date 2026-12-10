@@ -555,18 +555,20 @@ ratbagd_profile_get_debounces(sd_bus *bus,
 {
 	struct ratbagd_profile *profile = userdata;
 	struct ratbag_profile *lib_profile = profile->lib_profile;
-	unsigned int debounces[8];
-	unsigned int ndebounces = ARRAY_LENGTH(debounces);
+	unsigned int first;
+	size_t ndebounces;
 	int r;
 
 	r = sd_bus_message_open_container(reply, 'a', "u");
 	if (r < 0)
 		return r;
 
-	ndebounces = ratbag_profile_get_debounce_list(lib_profile, debounces, ndebounces);
-	assert(ndebounces <= ARRAY_LENGTH(debounces));
+	ndebounces = ratbag_profile_get_debounce_list(lib_profile, &first, 1);
+	unsigned int debounces[ndebounces ? ndebounces : 1];
+	if (ndebounces)
+		ratbag_profile_get_debounce_list(lib_profile, debounces, ndebounces);
 
-	for (unsigned int i = 0; i < ndebounces; i++) {
+	for (size_t i = 0; i < ndebounces; i++) {
 		verify_unsigned_int(debounces[i]);
 		r = sd_bus_message_append(reply, "u", debounces[i]);
 		if (r < 0)
