@@ -520,6 +520,16 @@ asus_driver_save_profiles(struct ratbag_device *device)
 }
 
 static int
+asus_test_hidraw(struct ratbag_device *device)
+{
+	/* The configuration interface is the only one with a vendor-defined
+	 * top-level usage page. The mouse interface may contain a vendor
+	 * block nested inside its standard collection, but its report 0
+	 * usage page is still Generic Desktop. */
+	return ratbag_hidraw_get_usage_page(device, 0) >= 0xff00;
+}
+
+static int
 asus_driver_probe(struct ratbag_device *device)
 {
 	int rc;
@@ -533,7 +543,14 @@ asus_driver_probe(struct ratbag_device *device)
 	struct ratbag_led *led;
 	uint32_t quirks = ratbag_device_data_asus_get_quirks(device->data);
 
-	rc = ratbag_open_hidraw(device);
+	if (quirks & ASUS_QUIRK_OMNI_RECEIVER) {
+		/* The shared receiver identifies the actual mouse through a
+		 * serial query and uses a different report framing, so leave
+		 * that path probing the matched node. */
+		rc = ratbag_open_hidraw(device);
+	} else {
+		rc = ratbag_find_hidraw(device, asus_test_hidraw);
+	}
 	if (rc)
 		return rc;
 
