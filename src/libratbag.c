@@ -580,6 +580,7 @@ ratbag_create_context(const struct ratbag_interface *interface,
 	ratbag_register_driver(ratbag, &asus_driver);
 	ratbag_register_driver(ratbag, &sinowealth_driver);
 	ratbag_register_driver(ratbag, &sinowealth_nubwo_driver);
+	ratbag_register_driver(ratbag, &tanto_driver);
 	ratbag_register_driver(ratbag, &openinput_driver);
 
 	return ratbag;
@@ -994,6 +995,13 @@ resolution_has_dpi(const struct ratbag_resolution *resolution,
 	return false;
 }
 
+/* A value equal to a write-only profile's cache can still be new to the device. */
+static inline bool
+profile_is_write_only(const struct ratbag_profile *profile)
+{
+	return ratbag_profile_has_capability(profile, RATBAG_PROFILE_CAP_WRITE_ONLY);
+}
+
 LIBRATBAG_EXPORT enum ratbag_error_code
 ratbag_resolution_set_dpi(struct ratbag_resolution *resolution,
 			  unsigned int dpi)
@@ -1003,7 +1011,7 @@ ratbag_resolution_set_dpi(struct ratbag_resolution *resolution,
 	if (!resolution_has_dpi(resolution, dpi))
 		return RATBAG_ERROR_VALUE;
 
-	if (resolution->dpi_x != dpi || resolution->dpi_y != dpi) {
+	if (resolution->dpi_x != dpi || resolution->dpi_y != dpi || profile_is_write_only(profile)) {
 		resolution->dpi_x = dpi;
 		resolution->dpi_y = dpi;
 		resolution->dirty = true;
@@ -1043,7 +1051,7 @@ LIBRATBAG_EXPORT enum ratbag_error_code
 ratbag_profile_set_report_rate(struct ratbag_profile *profile,
 			       unsigned int hz)
 {
-	if (profile->hz != hz) {
+	if (profile->hz != hz || profile_is_write_only(profile)) {
 		profile->hz = hz;
 		profile->dirty = true;
 		profile->rate_dirty = true;
@@ -1056,7 +1064,7 @@ LIBRATBAG_EXPORT enum ratbag_error_code
 ratbag_profile_set_angle_snapping(struct ratbag_profile *profile,
 				  int value)
 {
-	if (profile->angle_snapping != value) {
+	if (profile->angle_snapping != value || (value >= 0 && profile_is_write_only(profile))) {
 		profile->angle_snapping = value;
 		profile->dirty = true;
 		profile->angle_snapping_dirty = true;
@@ -1069,7 +1077,7 @@ LIBRATBAG_EXPORT enum ratbag_error_code
 ratbag_profile_set_debounce(struct ratbag_profile *profile,
 			    int value)
 {
-	if (profile->debounce != value) {
+	if (profile->debounce != value || (value >= 0 && profile_is_write_only(profile))) {
 		profile->debounce = value;
 		profile->dirty = true;
 		profile->debounce_dirty = true;

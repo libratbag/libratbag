@@ -186,6 +186,7 @@ src_libratbag = [
 	'src/driver-sinowealth.c',
 	'src/driver-sinowealth.h',
 	'src/driver-sinowealth-nubwo.c',
+	'src/driver-tanto.c',
 	'src/driver-marsgaming/driver-marsgaming.c',
 	'src/driver-marsgaming/marsgaming-buttons.c',
 	'src/driver-marsgaming/marsgaming-command.c',
@@ -338,10 +339,19 @@ if enable_tests
 						 dep_libutil],
 				include_directories : include_directories('src'),
 				install : false)
+	test_tanto = executable('test-tanto',
+				'test/test-tanto.c',
+				dependencies : [ dep_libratbag, dep_check ],
+				include_directories : include_directories('src'),
+				link_args : [ '-Wl,--wrap=ratbag_find_hidraw',
+					      '-Wl,--wrap=ratbag_hidraw_set_feature_report' ],
+				install : false)
 	test('test-context', test_context)
 	test('test-device', test_device)
 	test('test-util', test_util)
 	test('test-iconv-helper', test_iconv_helper)
+	test('test-tanto', test_tanto,
+	     env : ['LIBRATBAG_DATA_DIR=' + libratbag_data_dir_devel])
 
 	valgrind = find_program('valgrind', required : false)
 	if valgrind.found()
