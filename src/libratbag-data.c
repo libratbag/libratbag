@@ -189,6 +189,8 @@ hidpp20_quirk_from_string(const char *str)
 		return HIDPP20_QUIRK_G502X_PLUS;
 	if (streq(str, "INDEX_OFFSET"))
 		return HIDPP20_QUIRK_INDEX_OFFSET;
+	if (streq(str, "G733"))
+		return HIDPP20_QUIRK_G733;
 	return HIDPP20_QUIRK_NONE;
 }
 
@@ -307,6 +309,7 @@ init_data_sinowealth(struct ratbag *ratbag,
 		} else {
 			device->profile_count = -1;
 		}
+		g_clear_error(&error);
 
 		list_insert(&data->sinowealth.supported_devices, &device->link);
 	}
