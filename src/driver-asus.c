@@ -399,6 +399,11 @@ asus_driver_save_profile(struct ratbag_device *device, struct ratbag_profile *pr
 			/* convert brightness from 0-256 to 0-4 */
 			led_brightness = (uint8_t)round((double)led->brightness / 64.0);
 		}
+
+		/* there is no "off" mode, a static LED with brightness 0 is dark */
+		if (led->mode == RATBAG_LED_OFF)
+			led_brightness = 0;
+
 		rc = asus_set_led(device, led->index, led_mode, led_brightness, led->color);
 		if (rc)
 			return rc;
