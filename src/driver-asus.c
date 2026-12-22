@@ -66,6 +66,16 @@ struct asus_data {
 	int led_modes[ASUS_MAX_NUM_LED_MODES];
 };
 
+static enum ratbag_led_mode
+asus_driver_get_led_mode(const struct asus_data *drv_data, uint8_t asus_mode)
+{
+	/* G-Helper turns LEDs off with mode 0xf0, which is not in the table */
+	if (asus_mode >= ASUS_MAX_NUM_LED_MODES)
+		return RATBAG_LED_OFF;
+
+	return drv_data->led_modes[asus_mode];
+}
+
 static int
 asus_driver_load_profile(struct ratbag_device *device, struct ratbag_profile *profile, int dpi_preset)
 {
@@ -230,7 +240,7 @@ asus_driver_load_profile(struct ratbag_device *device, struct ratbag_profile *pr
 		if (quirks & ASUS_QUIRK_LED_V2) {
 			/* new layout: a single zone per response with data at
 			 * offset 4, brightness is 0-100 percent */
-			led->mode = drv_data->led_modes[led_data.raw[4]];
+			led->mode = asus_driver_get_led_mode(drv_data, led_data.raw[4]);
 			led->brightness = led_data.raw[5] * 255 / 100;
 			led->color.red = led_data.raw[6];
 			led->color.green = led_data.raw[7];
@@ -243,7 +253,7 @@ asus_driver_load_profile(struct ratbag_device *device, struct ratbag_profile *pr
 		else
 			asus_led = &led_data.data.led[led->index];
 
-		led->mode = drv_data->led_modes[asus_led->mode];
+		led->mode = asus_driver_get_led_mode(drv_data, asus_led->mode);
 		if (quirks & ASUS_QUIRK_RAW_BRIGHTNESS) {
 			led->brightness = asus_led->brightness;
 		} else {
@@ -399,6 +409,11 @@ asus_driver_save_profile(struct ratbag_device *device, struct ratbag_profile *pr
 			/* convert brightness from 0-256 to 0-4 */
 			led_brightness = (uint8_t)round((double)led->brightness / 64.0);
 		}
+
+		/* there is no "off" mode, a static LED with brightness 0 is dark */
+		if (led->mode == RATBAG_LED_OFF)
+			led_brightness = 0;
+
 		rc = asus_set_led(device, led->index, led_mode, led_brightness, led->color);
 		if (rc)
 			return rc;
