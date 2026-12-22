@@ -470,6 +470,8 @@ init_data_asus(struct ratbag *ratbag,
 				data->asus.quirks |= ASUS_QUIRK_LED_V2;
 			} else if (streq(quirks[i], "SETTINGS_V2")) {
 				data->asus.quirks |= ASUS_QUIRK_SETTINGS_V2;
+			} else if (streq(quirks[i], "DPI_COLORS")) {
+				data->asus.quirks |= ASUS_QUIRK_DPI_COLORS;
 			} else {
 				log_error(ratbag, "%s is invalid quirk. Ignoring...\n", quirks[i]);
 			}
