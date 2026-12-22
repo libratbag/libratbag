@@ -436,6 +436,22 @@ asus_set_dpi(struct ratbag_device *device, unsigned int index, unsigned int dpi)
 		.data.params[3] = (idpi >> 8) & 0xff,
 	};
 
+	if (quirks & ASUS_QUIRK_DPI_COLORS) {
+		/* the preset's indicator color is part of the request, so
+		 * send back the current one, otherwise it turns black */
+		union asus_request color_request = {
+			.data.cmd = ASUS_CMD_GET_SETTINGS,
+			.data.params[0] = 3,
+		};
+
+		rc = asus_query(device, &color_request, &response);
+		if (rc)
+			return rc;
+
+		/* 3 bytes (RGB) per preset, data starts at offset 4 */
+		memcpy(&request.data.params[4], &response.raw[4 + index * 3], 3);
+	}
+
 	rc = asus_query(device, &request, &response);
 	if (rc)
 		return rc;

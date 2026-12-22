@@ -139,6 +139,7 @@ def check_section_asus(section: configparser.SectionProxy):
             "OMNI_RECEIVER",
             "LED_V2",
             "SETTINGS_V2",
+            "DPI_COLORS",
         )
         for quirk in section["Quirks"].split(";"):
             assert quirk in quirks
