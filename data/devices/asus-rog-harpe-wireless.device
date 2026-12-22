@@ -1,6 +1,6 @@
 [Device]
 Name=ASUS ROG Harpe Wireless
-DeviceMatch=usb:0b05:1a92
+DeviceMatch=usb:0b05:1a92;usb:0b05:1a94
 DeviceType=mouse
 Driver=asus
 
