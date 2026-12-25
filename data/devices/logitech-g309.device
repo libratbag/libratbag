@@ -1,0 +1,5 @@
+[Device]
+Name=Logitech G309 LIGHTSPEED
+DeviceMatch=usb:046d:40b1
+DeviceType=mouse
+Driver=hidpp20
