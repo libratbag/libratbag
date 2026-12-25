@@ -251,6 +251,17 @@ asus_get_profile_data(struct ratbag_device *device, struct asus_profile_data *da
 	else
 		data->profile_id = response.data.results[8];
 
+	/* never trust an out-of-range profile id, switching to a profile
+	 * slot that does not exist leaves the mouse with no DPI and no
+	 * button bindings */
+	unsigned int profile_count = ratbag_device_data_asus_get_profile_count(device->data);
+	if (data->profile_id >= max(profile_count, 1U)) {
+		log_error(device->ratbag,
+			  "Invalid current profile %u (device has %u), assuming 0\n",
+			  data->profile_id, profile_count);
+		data->profile_id = 0;
+	}
+
 	if (response.data.results[9])
 		data->dpi_preset = response.data.results[9] - 1;
 	else
