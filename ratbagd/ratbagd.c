@@ -614,6 +614,12 @@ static void remove_ratbagd_devel_dbus_policy(void)
 #endif
 }
 
+static void print_usage(FILE *stream)
+{
+	fprintf(stream, "Usage: %s [--help | --version | --quiet | --verbose[=debug]]\n",
+		program_invocation_short_name);
+}
+
 int main(int argc, char *argv[])
 {
 	struct ratbagd *ctx = NULL;
@@ -632,6 +638,9 @@ int main(int argc, char *argv[])
 		if (streq(argv[1], "--version")) {
 			printf("%s\n", RATBAG_VERSION);
 			return 0;
+		} else if (streq(argv[1], "--help")) {
+			print_usage(stdout);
+			return 0;
 		} else if (streq(argv[1], "--quiet")) {
 			log_level = LL_QUIET;
 		} else if (streq(argv[1], "--verbose") || streq(argv[1], "--verbose=raw")) {
@@ -639,8 +648,7 @@ int main(int argc, char *argv[])
 		} else if (streq(argv[1], "--verbose=debug")) {
 			log_level = LL_VERBOSE;
 		} else {
-			fprintf(stderr, "Usage: %s [--version | --quiet | --verbose[=debug]]\n",
-				program_invocation_short_name);
+			print_usage(stderr);
 			r = -EINVAL;
 			goto exit;
 		}
