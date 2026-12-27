@@ -1,0 +1,5 @@
+[Device]
+Name=Ryunix Kojin MX10
+DeviceMatch=usb:04f3:026e;usb:04f3:026f
+DeviceType=mouse
+Driver=yuandaxin
