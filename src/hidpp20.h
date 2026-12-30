@@ -895,6 +895,16 @@ union hidpp20_macro_data {
 _Static_assert(sizeof(union hidpp20_macro_data) == 3, "Invalid size");
 
 #define HIDPP20_PROFILE_FORMAT_V7				0x07
+#define HIDPP20_PROFILE_FORMAT_V10				0x0a
+
+/* Formats with X/Y DPI values and indexed report rates. We only know some of
+ * their fields, so sectors are modified in place instead of being rebuilt. */
+static inline bool
+hidpp20_profile_format_is_extended(uint8_t format)
+{
+	return format == HIDPP20_PROFILE_FORMAT_V7 ||
+	       format == HIDPP20_PROFILE_FORMAT_V10;
+}
 
 struct hidpp20_profile {
 	uint16_t address;
@@ -908,7 +918,7 @@ struct hidpp20_profile {
 	unsigned current_dpi;
 	uint16_t dpi[HIDPP20_DPI_COUNT];
 	uint16_t dpi_y[HIDPP20_DPI_COUNT];
-	/* Keep unexposed format-7 fields, including LOD and alternate buttons. */
+	/* Keep unexposed fields of extended formats, including LOD and alternate buttons. */
 	uint8_t *raw_data;
 	union hidpp20_button_binding buttons[32];
 	union hidpp20_macro_data *macros[32];

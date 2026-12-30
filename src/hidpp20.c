@@ -2051,6 +2051,19 @@ int hidpp20_adjustable_report_rate_set_report_rate(struct hidpp20_device *device
 #define HIDPP20_PROFILE_V7_POWEROFF_OFFSET		46
 #define HIDPP20_PROFILE_V7_BUTTONS_OFFSET		48
 
+/* Format 10 offsets verified against captured G502 X LIGHTSPEED sectors.
+ * This is the classic layout, except that the report rate moved to two
+ * indices (0 = 125 Hz, ..., 6 = 8000 Hz) and that a second DPI list follows
+ * the buttons. Byte 0 is only used by the ROM profiles (interval in ms).
+ */
+#define HIDPP20_PROFILE_V10_DPI_OFFSET			3
+#define HIDPP20_PROFILE_V10_RATE_OFFSET		20
+#define HIDPP20_PROFILE_V10_POWERSAVE_OFFSET		28
+#define HIDPP20_PROFILE_V10_POWEROFF_OFFSET		30
+#define HIDPP20_PROFILE_V10_BUTTONS_OFFSET		32
+#define HIDPP20_PROFILE_V10_DPI_Y_OFFSET		86
+#define HIDPP20_PROFILE_V10_MAX_BUTTONS		13
+
 union hidpp20_internal_profile {
 	uint8_t data[HIDPP20_PROFILE_SIZE];
 	struct {
@@ -2473,17 +2486,25 @@ hidpp20_onboard_profiles_validate(struct hidpp20_device *device,
 	    (info->profile_format_id != HIDPP20_ONBOARD_PROFILES_PROFILE_TYPE_G900) &&
 	    (info->profile_format_id != HIDPP20_ONBOARD_PROFILES_PROFILE_TYPE_G915) &&
 	    (info->profile_format_id != HIDPP20_ONBOARD_PROFILES_PROFILE_TYPE_G502X) &&
-	    (info->profile_format_id != HIDPP20_PROFILE_FORMAT_V7)) {
+	    !hidpp20_profile_format_is_extended(info->profile_format_id)) {
 		hidpp_log_error(&device->base,
 				"Profile layout not supported: 0x%02x.\n",
 				info->profile_format_id);
 		return false;
 	}
 
-	if (info->profile_format_id == HIDPP20_PROFILE_FORMAT_V7 &&
+	if (hidpp20_profile_format_is_extended(info->profile_format_id) &&
 	    (info->sector_size != HIDPP20_PROFILE_V7_SECTOR_SIZE || info->button_count > 16 ||
 	     !info->profile_count || info->profile_count > 16)) {
-		hidpp_log_error(&device->base, "Unsupported format-7 profile dimensions.\n");
+		hidpp_log_error(&device->base, "Unsupported format-%u profile dimensions.\n",
+				info->profile_format_id);
+		return false;
+	}
+
+	if (info->profile_format_id == HIDPP20_PROFILE_FORMAT_V10 &&
+	    info->button_count > HIDPP20_PROFILE_V10_MAX_BUTTONS) {
+		hidpp_log_error(&device->base, "Too many buttons for profile format 10: %u.\n",
+				info->button_count);
 		return false;
 	}
 
@@ -2535,7 +2556,7 @@ hidpp20_onboard_profiles_allocate(struct hidpp20_device *device,
 
 	/* Apply quirk for devices that return 1-indexed profile */
 	if (((device->quirks & HIDPP20_QUIRK_INDEX_OFFSET) ||
-	     info.profile_format_id == HIDPP20_PROFILE_FORMAT_V7) && active_profile_index > 0)
+	     hidpp20_profile_format_is_extended(info.profile_format_id)) && active_profile_index > 0)
 		active_profile_index--;
 
 	profiles = zalloc(sizeof(struct hidpp20_profiles));
@@ -2547,7 +2568,7 @@ hidpp20_onboard_profiles_allocate(struct hidpp20_device *device,
 	profiles->num_rom_profiles = info.profile_count_oob;
 	profiles->num_buttons = min(info.button_count, 16);
 	profiles->num_modes = HIDPP20_DPI_COUNT;
-	profiles->num_leds = info.profile_format_id == HIDPP20_PROFILE_FORMAT_V7 ? 0 : HIDPP20_LED_COUNT;
+	profiles->num_leds = hidpp20_profile_format_is_extended(info.profile_format_id) ? 0 : HIDPP20_LED_COUNT;
 	profiles->has_g_shift = (info.mechanical_layout & 0x03) == 0x02;
 	profiles->has_dpi_shift = ((info.mechanical_layout & 0x0c) >> 2) == 0x02;
 	profiles->active_profile_index = active_profile_index;
@@ -2776,11 +2797,11 @@ hidpp20_onboard_profiles_write_dict(struct hidpp20_device *device,
 	uint16_t sector_size = profiles_list->sector_size;
 	_cleanup_free_ uint8_t *data = NULL;
 	int rc;
-	bool v7 = profiles_list->profile_format == HIDPP20_PROFILE_FORMAT_V7;
+	bool extended = hidpp20_profile_format_is_extended(profiles_list->profile_format);
 
 	data = hidpp20_onboard_profiles_allocate_sector(profiles_list);
 
-	if (v7) {
+	if (extended) {
 		memset(data, 0xff, sector_size);
 		if (profiles_list->raw_directory)
 			memcpy(data, profiles_list->raw_directory, sector_size);
@@ -2790,7 +2811,7 @@ hidpp20_onboard_profiles_write_dict(struct hidpp20_device *device,
 		data[buffer_index++] = 0x00;
 		data[buffer_index++] = i + 1;
 		data[buffer_index++] = !!profiles_list->profiles[i].enabled;
-		if (v7)
+		if (extended)
 			buffer_index++;
 		else
 			data[buffer_index++] = 0x00;
@@ -2799,12 +2820,12 @@ hidpp20_onboard_profiles_write_dict(struct hidpp20_device *device,
 	data[buffer_index++] = 0xFF;
 	data[buffer_index++] = 0xFF;
 
-	data[buffer_index++] = v7 ? 0xff : 0x00;
-	data[buffer_index++] = v7 ? 0xff : 0x00;
+	data[buffer_index++] = extended ? 0xff : 0x00;
+	data[buffer_index++] = extended ? 0xff : 0x00;
 
-	if (!v7)
+	if (!extended)
 		memset(data + buffer_index, 0xff, sector_size - buffer_index);
-	if (v7 && profiles_list->raw_directory &&
+	if (extended && profiles_list->raw_directory &&
 	    !memcmp(data, profiles_list->raw_directory, sector_size - 2))
 		return 0;
 
@@ -2822,7 +2843,7 @@ hidpp20_onboard_profiles_write_dict(struct hidpp20_device *device,
 	if (rc)
 		hidpp_log_error(&device->base, "failed to write profile dictionary\n");
 
-	if (!rc && v7) {
+	if (!rc && extended) {
 		if (!profiles_list->raw_directory)
 			profiles_list->raw_directory = zalloc(sector_size);
 		memcpy(profiles_list->raw_directory, data, sector_size);
@@ -2987,6 +3008,68 @@ hidpp20_onboard_profiles_read_led(struct hidpp20_led *led,
 	led->brightness = brightness;
 }
 
+static unsigned int
+hidpp20_profile_v10_get_report_rate(const uint8_t *data)
+{
+	uint8_t rate = data[HIDPP20_PROFILE_V10_RATE_OFFSET];
+
+	if (rate <= 6)
+		return 125U << rate;
+	/* ROM profiles leave the index unset */
+	if (data[0] != 0 && data[0] != 0xff)
+		return 1000 / data[0];
+	return 1000;
+}
+
+static void
+hidpp20_profile_v10_parse(struct hidpp20_profile *profile, const uint8_t *data)
+{
+	unsigned int i;
+
+	profile->report_rate = hidpp20_profile_v10_get_report_rate(data);
+	profile->default_dpi = data[1];
+	profile->switched_dpi = data[2];
+	profile->powersave_timeout = get_unaligned_le_u16(data + HIDPP20_PROFILE_V10_POWERSAVE_OFFSET);
+	profile->poweroff_timeout = get_unaligned_le_u16(data + HIDPP20_PROFILE_V10_POWEROFF_OFFSET);
+	for (i = 0; i < HIDPP20_DPI_COUNT; i++) {
+		uint16_t dpi_y = get_unaligned_le_u16(data + HIDPP20_PROFILE_V10_DPI_Y_OFFSET + 2 * i);
+
+		profile->dpi[i] = get_unaligned_le_u16(data + HIDPP20_PROFILE_V10_DPI_OFFSET + 2 * i);
+		/* unset in ROM profiles, the sensor uses X for both axes */
+		profile->dpi_y[i] = dpi_y == 0xffff ? profile->dpi[i] : dpi_y;
+	}
+}
+
+static int
+hidpp20_profile_v10_update(const struct hidpp20_profile *profile, uint8_t *data)
+{
+	unsigned int i, rate;
+
+	if (profile->default_dpi >= HIDPP20_DPI_COUNT)
+		return -EINVAL;
+
+	/* The two indices may differ, only touch them on an actual change */
+	if (profile->report_rate != hidpp20_profile_v10_get_report_rate(data)) {
+		for (rate = 0; rate <= 6; rate++)
+			if ((125U << rate) == profile->report_rate)
+				break;
+		if (rate > 6)
+			return -EINVAL;
+		data[0] = 0xff;
+		data[HIDPP20_PROFILE_V10_RATE_OFFSET] = rate;
+		data[HIDPP20_PROFILE_V10_RATE_OFFSET + 1] = rate;
+	}
+
+	data[1] = profile->default_dpi;
+	data[2] = profile->switched_dpi;
+	for (i = 0; i < HIDPP20_DPI_COUNT; i++) {
+		set_unaligned_le_u16(data + HIDPP20_PROFILE_V10_DPI_OFFSET + 2 * i, profile->dpi[i]);
+		set_unaligned_le_u16(data + HIDPP20_PROFILE_V10_DPI_Y_OFFSET + 2 * i, profile->dpi_y[i]);
+	}
+
+	return 0;
+}
+
 static int
 hidpp20_onboard_profiles_parse_profile(struct hidpp20_device *device,
 				       struct hidpp20_profiles *profiles_list,
@@ -3019,6 +3102,19 @@ hidpp20_onboard_profiles_parse_profile(struct hidpp20_device *device,
 							      data)) {
 			return -EAGAIN;
 		}
+	}
+
+	if (profiles_list->profile_format == HIDPP20_PROFILE_FORMAT_V10) {
+		if (data[1] >= HIDPP20_DPI_COUNT)
+			return -EPROTO;
+		hidpp20_profile_v10_parse(profile, data);
+		hidpp20_buttons_to_cpu(device, profiles_list, profile,
+				      (union hidpp20_button_binding *)(data + HIDPP20_PROFILE_V10_BUTTONS_OFFSET),
+				      profiles_list->num_buttons);
+		free(profile->raw_data);
+		profile->raw_data = data;
+		data = NULL;
+		return 0;
 	}
 
 	if (profiles_list->profile_format == HIDPP20_PROFILE_FORMAT_V7) {
@@ -3118,7 +3214,7 @@ hidpp20_onboard_profiles_initialize(struct hidpp20_device *device,
 							     profiles->sector_size,
 							     data);
 	if (crc_valid) {
-		if (profiles->profile_format == HIDPP20_PROFILE_FORMAT_V7) {
+		if (hidpp20_profile_format_is_extended(profiles->profile_format)) {
 			free(profiles->raw_directory);
 			profiles->raw_directory = zalloc(profiles->sector_size);
 			memcpy(profiles->raw_directory, data, profiles->sector_size);
@@ -3232,6 +3328,30 @@ hidpp20_onboard_profiles_write_led(struct hidpp20_internal_led *internal_led,
 }
 
 static int
+hidpp20_profile_v7_update(const struct hidpp20_profile *profile, uint8_t *data)
+{
+	unsigned int i, rate;
+
+	for (rate = 0; rate <= 6; rate++)
+		if ((125U << rate) == profile->report_rate)
+			break;
+	if (rate > 6 || profile->default_dpi >= HIDPP20_DPI_COUNT)
+		return -EINVAL;
+
+	data[0] = rate;
+	data[1] = profile->default_dpi;
+	data[2] = profile->switched_dpi;
+	for (i = 0; i < HIDPP20_DPI_COUNT; i++) {
+		uint8_t *dpi = data + HIDPP20_PROFILE_V7_DPI_OFFSET + HIDPP20_PROFILE_V7_DPI_STRIDE * i;
+
+		set_unaligned_le_u16(dpi, profile->dpi[i]);
+		set_unaligned_le_u16(dpi + 2, profile->dpi_y[i]);
+	}
+
+	return 0;
+}
+
+static int
 hidpp20_onboard_profiles_write_profile(struct hidpp20_device *device,
 				       struct hidpp20_profiles *profiles_list,
 				       unsigned int index)
@@ -3250,28 +3370,25 @@ hidpp20_onboard_profiles_write_profile(struct hidpp20_device *device,
 	data = hidpp20_onboard_profiles_allocate_sector(profiles_list);
 	pdata = (union hidpp20_internal_profile *)data;
 
-	if (profiles_list->profile_format == HIDPP20_PROFILE_FORMAT_V7) {
-		unsigned rate;
+	if (hidpp20_profile_format_is_extended(profiles_list->profile_format)) {
+		unsigned int buttons_offset;
 
 		if (!profile->raw_data)
 			return -EINVAL;
-		for (rate = 0; rate <= 6; rate++)
-			if ((125U << rate) == profile->report_rate)
-				break;
-		if (rate > 6 || profile->default_dpi >= HIDPP20_DPI_COUNT)
-			return -EINVAL;
 		memcpy(data, profile->raw_data, sector_size);
-		data[0] = rate;
-		data[1] = profile->default_dpi;
-		data[2] = profile->switched_dpi;
-		for (i = 0; i < HIDPP20_DPI_COUNT; i++) {
-			uint8_t *dpi = data + HIDPP20_PROFILE_V7_DPI_OFFSET + HIDPP20_PROFILE_V7_DPI_STRIDE * i;
 
-			set_unaligned_le_u16(dpi, profile->dpi[i]);
-			set_unaligned_le_u16(dpi + 2, profile->dpi_y[i]);
+		if (profiles_list->profile_format == HIDPP20_PROFILE_FORMAT_V10) {
+			rc = hidpp20_profile_v10_update(profile, data);
+			buttons_offset = HIDPP20_PROFILE_V10_BUTTONS_OFFSET;
+		} else {
+			rc = hidpp20_profile_v7_update(profile, data);
+			buttons_offset = HIDPP20_PROFILE_V7_BUTTONS_OFFSET;
 		}
+		if (rc)
+			return rc;
+
 		hidpp20_buttons_from_cpu(profile,
-					(union hidpp20_button_binding *)(data + HIDPP20_PROFILE_V7_BUTTONS_OFFSET),
+					(union hidpp20_button_binding *)(data + buttons_offset),
 					profiles_list->num_buttons);
 		/* A ROM fallback must be copied to flash even when unmodified. */
 		if (profile->address == sector &&

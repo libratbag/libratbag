@@ -1017,7 +1017,7 @@ hidpp20drv_update_resolution_dpi_8100(struct ratbag_resolution *resolution,
 
 	h_profile = &drv_data->profiles->profiles[profile->index];
 	h_profile->dpi[resolution->index] = dpi;
-	if (drv_data->profiles->profile_format == HIDPP20_PROFILE_FORMAT_V7)
+	if (hidpp20_profile_format_is_extended(drv_data->profiles->profile_format))
 		h_profile->dpi_y[resolution->index] = dpi_y;
 
 	if (resolution->is_default)
@@ -1295,7 +1295,7 @@ hidpp20drv_read_profile_8100(struct ratbag_profile *profile)
 			res->is_disabled = true;
 			dpi = sensor->dpi_min;
 		}
-		if (drv_data->profiles->profile_format == HIDPP20_PROFILE_FORMAT_V7 &&
+		if (hidpp20_profile_format_is_extended(drv_data->profiles->profile_format) &&
 		    sensor->separate_xy) {
 			int dpi_y = p->dpi_y[res->index];
 
