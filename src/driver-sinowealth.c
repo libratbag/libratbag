@@ -21,6 +21,8 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#include <limits.h>
+
 #include "driver-sinowealth.h"
 
 #include "libratbag-data.h"
@@ -162,6 +164,7 @@ _Static_assert(sizeof(struct sinowealth_color) == 3, "Invalid size");
 
 /* Sensor IDs used in SinoWealth firmware and software. */
 enum sinowealth_sensor {
+	SINOWEALTH_SENSOR_A3050 = 0x02,
 	SINOWEALTH_SENSOR_PMW3360 = 0x06,
 	SINOWEALTH_SENSOR_PMW3212 = 0x08,
 	SINOWEALTH_SENSOR_PMW3327 = 0x0e,
@@ -478,6 +481,10 @@ _Static_assert(sizeof(struct sinowealth_macro_report) == SINOWEALTH_CONFIG_REPOR
 struct sinowealth_data {
 	/* Whether the device uses REPORT_ID_CONFIG or REPORT_ID_CONFIG_LONG. */
 	bool is_long;
+	/* Firmware X182 (Pichau P301) expects full config size in byte 3,
+	 * zeroed header bytes 2 and 4..7, and a short delay between flash writes.
+	 */
+	bool is_x182;
 	enum sinowealth_led_format led_type;
 	unsigned int button_count;
 	unsigned int config_size;
@@ -689,11 +696,17 @@ sinowealth_raw_to_report_rate(uint8_t raw)
 	return 0;
 }
 
+/* Discrete DPI table for Avago/PixArt A3050 (`raw = 0x01..0x0b`). */
+static const unsigned int SINOWEALTH_A3050_DPIS[] = {
+	500, 750, 1000, 1250, 1500, 1750, 2000, 2500, 3000, 3500, 4000,
+};
+
 /* @return Maximum DPI for sensor `sensor` or 0 on error. */
 static unsigned int
 sinowealth_get_max_dpi_for_sensor(enum sinowealth_sensor sensor)
 {
 	switch (sensor) {
+	case SINOWEALTH_SENSOR_A3050: return 4000;
 	case SINOWEALTH_SENSOR_PMW3327: return 10200;
 	case SINOWEALTH_SENSOR_PMW3212: return 7200;
 	case SINOWEALTH_SENSOR_PMW3360: return 12000;
@@ -711,6 +724,14 @@ sinowealth_raw_to_dpi(struct ratbag_device *device, unsigned int raw)
 {
 	struct sinowealth_data *drv_data = device->drv_data;
 	enum sinowealth_sensor sensor = drv_data->configs[0].sensor_type;
+
+	if (sensor == SINOWEALTH_SENSOR_A3050) {
+		if (raw == 0)
+			return SINOWEALTH_A3050_DPIS[0];
+		if (raw > ARRAY_LENGTH(SINOWEALTH_A3050_DPIS))
+			return SINOWEALTH_A3050_DPIS[ARRAY_LENGTH(SINOWEALTH_A3050_DPIS) - 1];
+		return SINOWEALTH_A3050_DPIS[raw - 1];
+	}
 
 	if (sensor == SINOWEALTH_SENSOR_PMW3327 || sensor == SINOWEALTH_SENSOR_PMW3360)
 		raw += 1;
@@ -731,6 +752,20 @@ sinowealth_dpi_to_raw(struct ratbag_device *device, unsigned int dpi)
 	enum sinowealth_sensor sensor = drv_data->configs[0].sensor_type;
 
 	assert(dpi >= SINOWEALTH_DPI_MIN && dpi <= sinowealth_get_max_dpi_for_sensor(sensor));
+
+	if (sensor == SINOWEALTH_SENSOR_A3050) {
+		size_t best = 0;
+		unsigned int best_diff = UINT_MAX;
+		for (size_t i = 0; i < ARRAY_LENGTH(SINOWEALTH_A3050_DPIS); i++) {
+			const unsigned int d = SINOWEALTH_A3050_DPIS[i];
+			const unsigned int diff = d > dpi ? d - dpi : dpi - d;
+			if (diff < best_diff) {
+				best_diff = diff;
+				best = i;
+			}
+		}
+		return (uint8_t)(best + 1);
+	}
 
 	uint8_t raw = (uint8_t)(dpi / 100);
 
@@ -1727,6 +1762,8 @@ sinowealth_init_profile(struct ratbag_device *device)
 	ratbag_device_set_firmware_version(device, fw_version);
 	log_debug(device->ratbag, "Firmware version: %s\n", fw_version);
 
+	drv_data->is_x182 = strneq(fw_version, "X182", SINOWEALTH_FW_VERSION_LEN);
+
 	const struct sinowealth_device_data *device_data = sinowealth_find_device_data(device, fw_version);
 
 	if (device_data == NULL) {
@@ -1808,8 +1845,11 @@ sinowealth_init_profile(struct ratbag_device *device)
 	 * We don't support them yet, so it's not a priority now.
 	 */
 
+	const bool is_a3050 = config->sensor_type == SINOWEALTH_SENSOR_A3050;
 	/* Number of DPIs = all DPIs from min to max (inclusive). */
-	const unsigned int num_dpis = (sinowealth_get_max_dpi_for_sensor(config->sensor_type) - SINOWEALTH_DPI_MIN) / SINOWEALTH_DPI_STEP + 1;
+	const unsigned int num_dpis = is_a3050
+		? ARRAY_LENGTH(SINOWEALTH_A3050_DPIS)
+		: (sinowealth_get_max_dpi_for_sensor(config->sensor_type) - SINOWEALTH_DPI_MIN) / SINOWEALTH_DPI_STEP + 1;
 
 	ratbag_device_init_profiles(device, drv_data->profile_count, SINOWEALTH_NUM_DPIS, drv_data->button_count, drv_data->led_count);
 
@@ -1845,7 +1885,9 @@ sinowealth_init_profile(struct ratbag_device *device)
 	/* Generate DPI list */
 	unsigned int dpis[num_dpis];
 	for (unsigned int i = 0; i < num_dpis; i++) {
-		dpis[i] = SINOWEALTH_DPI_MIN + i * SINOWEALTH_DPI_STEP;
+		dpis[i] = is_a3050
+			? SINOWEALTH_A3050_DPIS[i]
+			: SINOWEALTH_DPI_MIN + i * SINOWEALTH_DPI_STEP;
 	}
 
 	ratbag_device_for_each_profile(device, profile) {
@@ -1859,7 +1901,8 @@ sinowealth_init_profile(struct ratbag_device *device)
 
 		ratbag_profile_for_each_resolution(profile, resolution) {
 			ratbag_resolution_set_dpi_list(resolution, dpis, num_dpis);
-			ratbag_resolution_set_cap(resolution, RATBAG_RESOLUTION_CAP_SEPARATE_XY_RESOLUTION);
+			if (!is_a3050)
+				ratbag_resolution_set_cap(resolution, RATBAG_RESOLUTION_CAP_SEPARATE_XY_RESOLUTION);
 			ratbag_resolution_set_cap(resolution, RATBAG_RESOLUTION_CAP_DISABLE);
 		}
 
@@ -1921,12 +1964,19 @@ sinowealth_write_buttons(struct ratbag_device *device)
 		buttons->report_id = config_report_id;
 		buttons->command_id = sinowealth_get_buttons_command(profile_index);
 		buttons->config_write = SINOWEALTH_BUTTON_SIZE - 8;
+		if (drv_data->is_x182) {
+			buttons->unknown1 = 0;
+			memset(buttons->unknown2, 0, sizeof(buttons->unknown2));
+		}
 
 		rc = sinowealth_query_write(device, (uint8_t*)buttons, sizeof(*buttons));
 		if (rc < 0) {
 			log_error(device->ratbag, "Error while writing buttons: %s (%d)\n", strerror(-rc), rc);
 			return rc;
 		}
+
+		if (drv_data->is_x182)
+			msleep(30);
 	}
 
 	return 0;
@@ -1950,13 +2000,23 @@ sinowealth_write_configs(struct ratbag_device *device)
 
 		config->report_id = config_report_id;
 		config->command_id = sinowealth_get_config_command(profile_index);
-		config->config_write = (uint8_t)drv_data->config_size - 8;
+		if (drv_data->is_x182) {
+			config->unknown1 = 0;
+			config->config_write = (uint8_t)drv_data->config_size;
+			/* Clear header bytes 4..7 while preserving byte 8 (unknown2[4] == 0x64). */
+			memset(config->unknown2, 0, 4);
+		} else {
+			config->config_write = (uint8_t)drv_data->config_size - 8;
+		}
 
 		rc = sinowealth_query_write(device, (uint8_t*)config, sizeof(*config));
 		if (rc < 0) {
 			log_error(device->ratbag, "Error while writing config %zu: %s (%d)\n", profile_index, strerror(-rc), rc);
 			return rc;
 		}
+
+		if (drv_data->is_x182)
+			msleep(30);
 	}
 
 	return 0;
@@ -2006,6 +2066,9 @@ sinowealth_write_macros(struct ratbag_device *device)
 				log_error(device->ratbag, "Error while writing macro %u: %s (%d)\n", macro.index, strerror(-rc), rc);
 				return rc;
 			}
+
+			if (drv_data->is_x182)
+				msleep(30);
 		}
 	}
 
