@@ -14,6 +14,20 @@ else
   message('Embedding libratbag source will not work because an older version of meson is used')
 endif
 
+# Version string reported to the user. When building from a git checkout this
+# includes the latest tag and the commit, so it is clear that the build is not
+# a release.
+ratbag_version = meson.project_version()
+git = find_program('git', required : false)
+if git.found()
+  git_describe = run_command(git, '--git-dir', join_paths(project_source_root, '.git'),
+			     'describe', '--tags', '--long', '--always',
+			     check : false)
+  if git_describe.returncode() == 0
+    ratbag_version = '@0@ (@1@)'.format(ratbag_version, git_describe.stdout().strip())
+  endif
+endif
+
 # The DBus API version. Increase this every time the DBus API changes.
 # No backwards/forwards guarantee, clients are expected to understand
 # whatever ratbagd speaks or bail out. This should be removed if we ever
@@ -50,7 +64,7 @@ add_project_arguments(cflags, language: 'c')
 # is generated at the end of this file
 config_h = configuration_data()
 config_h.set('_GNU_SOURCE', '1')
-config_h.set_quoted('RATBAG_VERSION', meson.project_version())
+config_h.set_quoted('RATBAG_VERSION', ratbag_version)
 config_h.set('RATBAGD_API_VERSION', ratbagd_api_version)
 libratbag_data_dir = join_paths(get_option('prefix'),
 				get_option('datadir'),
@@ -520,7 +534,7 @@ endif
 
 config_ratbagctl = configuration_data()
 config_ratbagctl.set('RATBAGD_API_VERSION', ratbagd_api_version)
-config_ratbagctl.set('version', meson.project_version())
+config_ratbagctl.set('version', ratbag_version)
 
 ratbagctl_body = configure_file(input : 'tools/ratbagctl.body.py.in',
 			      output : 'ratbagctl.body.py',
